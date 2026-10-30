@@ -1,0 +1,198 @@
+---
+title: "Cox regression with time-varying hypothyroidism"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, comment = "#>")
+```
+
+## 1. Simulated dataset
+
+Simulated data are used to illustrate the methodology in the paper. The dataset contains 2,000 participants, with one row per participant. All times are ages in years.
+
+| Variable | Description |
+|---|---|
+| `person_id` | Participant identifier. |
+| `sex` | 0 = male; 1 = female. |
+| `entry_age`, `end_of_follow_up` | Ages at entry and administrative censoring. |
+| `skin_cancer_time` | Age at first skin cancer or censoring. |
+| `skin_cancer` | 1 = skin cancer event; 0 = censored. |
+| `hythy_ai`, `hythy_non_ai` | Indicators of autoimmune and non-autoimmune hypothyroidism. |
+| `hythy_ai_time`, `hythy_non_ai_time` | Diagnosis ages; NA when no diagnosis was recorded. |
+| `prs_hythy`, `prs_skin_cancer` | Standardized hypothyroidism and skin cancer PRSs. |
+| `PC1`, `PC2` | Genetic principal component covariates. |
+
+```{r step-1}
+library(survival)
+
+df <- read.csv("simulated_cohort.csv")
+head(df)
+```
+
+## 2. Create time-varying covariates
+
+`tmerge()` splits each participant's follow-up into intervals within which the diagnosis indicators remain constant.
+
+```{r step-2}
+timedata <- tmerge(
+  data1 = df,
+  data2 = df,
+  id = person_id,
+  tstart = entry_age,
+  tstop = skin_cancer_time,
+  skin_cancer_td = event(skin_cancer_time, skin_cancer),
+  hythy_ai_td = tdc(hythy_ai_time, hythy_ai, init = 0),
+  hythy_non_ai_td = tdc(hythy_non_ai_time, hythy_non_ai, init = 0)
+)
+
+head(timedata[c(
+  "person_id", "tstart", "tstop",
+  "hythy_ai_td", "hythy_non_ai_td", "skin_cancer_td"
+)])
+```
+
+## 3. Fit the Cox model
+
+The model includes sex-specific baseline hazards, both PRSs, time-varying hypothyroidism, and the H-PRS-by-hypothyroidism interaction. Standard errors are clustered by participant.
+
+```{r step-3}
+res <- coxph(
+  Surv(tstart, tstop, skin_cancer_td) ~
+    strata(sex) + PC1 + PC2 + prs_skin_cancer +
+    prs_hythy * hythy_ai_td + hythy_non_ai_td,
+  data = timedata,
+  cluster = person_id
+)
+
+summary(res)
+```
+
+## 4. Obtain the median HR and 95% CI for a risk profile
+
+The example estimates the hazard ratio for individuals with autoimmune
+hypothyroidism and H-PRS in the lowest quartile. H-PRS values are retained
+for individuals in the group, while SC-PRS is fixed at zero. The reference
+profile has no hypothyroidism and both PRSs equal to zero.
+
+```{r step-4}
+
+H_P25 <- quantile(
+  df$prs_hythy,
+  0.25
+)
+
+group <- df[
+  df$prs_hythy <= H_P25,
+]
+
+b <- coef(res)
+V <- vcov(res)
+
+# Individual HRs
+individual_HR <- exp(
+  b["hythy_ai_td"] +
+  b["prs_hythy"] * group$prs_hythy +
+  b["prs_hythy:hythy_ai_td"] * group$prs_hythy
+)
+
+# Median HR
+median_HR <- median(individual_HR)
+
+# 95% confidence interval
+set.seed(2026)
+
+beta_sim <- MASS::mvrnorm(
+  2000,
+  mu = b,
+  Sigma = V
+)
+
+simulated_HR <- apply(
+  beta_sim,
+  1,
+  function(beta) {
+
+    median(
+      exp(
+        beta["hythy_ai_td"] +
+        beta["prs_hythy"] * group$prs_hythy +
+        beta["prs_hythy:hythy_ai_td"] * group$prs_hythy
+      )
+    )
+  }
+)
+
+CI <- quantile(
+  simulated_HR,
+  c(0.025, 0.975)
+)
+hr_result <- data.frame(
+  HR = median_HR,
+  lower_95 = CI[1],
+  upper_95 = CI[2]
+)
+
+print(hr_result)
+```
+
+## 5. Calculate 10-year risk
+
+The 10-year risk can be calculated from the estimated baseline cumulative
+hazard and the median hazard ratio for the selected risk group.
+
+```{r step-5}
+
+age_start <- 60
+age_end <- 70
+
+# Reference profile used to obtain the male baseline cumulative hazard
+reference <- data.frame(
+  sex = 0,
+  PC1 = 0,
+  PC2 = 0,
+  prs_skin_cancer = 0,
+  prs_hythy = 0,
+  hythy_ai_td = 0,
+  hythy_non_ai_td = 0
+)
+
+# Obtain cumulative baseline hazard for the reference profile
+bh <- basehaz(
+  res,
+  newdata = reference
+)
+
+bh <- bh[
+  order(bh$time),
+]
+
+# Cumulative hazard at a given age
+H0 <- function(age) {
+
+  i <- findInterval(
+    age,
+    bh$time
+  )
+
+  c(0, bh$hazard)[i + 1L]
+}
+
+# Baseline cumulative hazard between ages 60 and 70
+delta_H0 <- H0(age_end) - H0(age_start)
+
+# 10-year risk for the selected clinical-genetic group
+risk_10y <- 1 - exp(
+  -delta_H0 * hr_result$HR
+)
+
+risk_result <- data.frame(
+  age_start = age_start,
+  age_end = age_end,
+  HR = hr_result$HR,
+  risk_10y = risk_10y,
+  risk_percent = 100 * risk_10y
+)
+
+print(risk_result)
+```
